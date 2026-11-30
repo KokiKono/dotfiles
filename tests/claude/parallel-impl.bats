@@ -184,6 +184,12 @@ field() { jq -r --arg id "$1" ".prs[] | select(.id == \$id) | $2" "${STATE}"; }
         >"${BATS_TEST_TMPDIR}/screen"
     panes status "${STATE}"
     [ "$(jq -r .marker <<<"$output")" = "PARALLEL-IMPL: DONE https://github.com/o/r/pull/7" ]
+    # 印が画面から消えた後に同じ印がまた出たら、新しい印として返す
+    : >"${BATS_TEST_TMPDIR}/screen"
+    panes status "${STATE}"
+    echo 'PARALLEL-IMPL: DONE https://github.com/o/r/pull/7' >"${BATS_TEST_TMPDIR}/screen"
+    panes status "${STATE}"
+    [ "$(jq -r .marker <<<"$output")" = "PARALLEL-IMPL: DONE https://github.com/o/r/pull/7" ]
 }
 
 @test "status: counts ticks a working child keeps the same message, resets when it changes" {

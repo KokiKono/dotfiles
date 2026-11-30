@@ -87,7 +87,7 @@ cmd_spawn() {
   main=$(jq -r '.main_pane // empty' "$file")
   if [[ -z $main ]]; then
     main=$(__hz_current_pane) || pi_die "main のペインを特定できません"
-    st_update "$file" '.main_pane = $p' --arg p "$main"
+    st_update "$file" '.main_pane = $p' --arg p "$main" || pi_die "state.json を更新できません"
   fi
   tail=$(jq -r '.layout_tail // empty' "$file")
   target=${tail:-$main}
@@ -96,7 +96,8 @@ cmd_spawn() {
   __hz_rename_pane "$pane" "$id"
   st_update "$file" '.layout_tail = $p | (.prs[] | select(.id == $id)) |= (
       .pane = $p | .worktree = $w | .base = $b | .status = "running" | .last_msg = "" | .stale = 0)' \
-    --arg id "$id" --arg p "$pane" --arg w "$wtdir" --arg b "$base"
+    --arg id "$id" --arg p "$pane" --arg w "$wtdir" --arg b "$base" \
+    || pi_die "state.json を更新できません（ペイン $pane は作成済み）"
 
   # TUI では agent のラベルが herdr 全体で一意である必要があるので、セッションの名前を前に付ける
   local label="pi-${sdir:t}-$id"
@@ -126,8 +127,15 @@ cmd_status() {
       # 子がその雛形の例文（DONE <PR の URL>）を画面に写しただけのものは拾わない
       marker=$(__hz_read_pane "$pane" 60 \
                  | grep -oE 'PARALLEL-IMPL: (DONE https://[^[:space:]]+|NEED-HUMAN [^<[:space:]].*)' | tail -n 1)
-      # 一度返した印は、子の画面から流れ出るまで残っている。同じ印を毎 tick 返さないよう、前回の印と同じなら返さない
-      [[ -n $marker ]] && { [[ $marker == "$seen" ]] && marker="" || seen=$marker }
+      # 一度返した印は、子の画面から流れ出るまで残っている。同じ印を毎 tick 返さないよう、前回の印と同じなら返さない。
+      # 画面から消えたら忘れ、子が同じ印をもう一度出したときは新しい印として返す
+      if [[ -z $marker ]]; then
+        seen=""
+      elif [[ $marker == "$seen" ]]; then
+        marker=""
+      else
+        seen=$marker
+      fi
       if [[ $state == working && -n $msg && $msg == "$last" ]]; then
         stale=$(( ${stale:-0} + 1 ))
       else
