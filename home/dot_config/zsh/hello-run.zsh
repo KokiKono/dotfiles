@@ -330,31 +330,34 @@ __hr_default_branch() {
   return 1
 }
 
-# __hr_make_worktree <repo-dir> <session-dir> <branch>
-# worktree-path をこの呼び出しだけ上書きして <session-dir>/<repo名> に作る。
+# __hr_make_worktree <repo-dir> <session-dir> <branch> [<worktree-dir>] [<base>]
+# worktree-path をこの呼び出しだけ上書きして <worktree-dir>（既定は <session-dir>/<repo名>）に作る。
+# base の既定は origin/<既定ブランチ>。
 # `command wt` で zsh ラッパー（cd 誘導）を迂回し、--no-cd で呼び出し元シェルも動かさない。
 # 進捗表示を壊さないよう wt の出力は stderr（= ステップのログ）へ送り、失敗時だけ見せる。
 __hr_make_worktree() {
   emulate -L zsh
-  local repodir=$1 sdir=$2 branch=$3
+  local repodir=$1 sdir=$2 branch=$3 wtdir=${4:-$2/${1:t}} base=$5
   # wt は fetch せず、--base の既定も「ローカルの」デフォルトブランチなので、そのままだと
   # 母体リポジトリを最後に pull した時点から枝が生える。origin を取り込んだうえで
   # base に origin/<default> を明示し、常に最新から切る。
   # （base とブランチ名が異なるので upstream は付かない。これは変更前と同じ挙動。）
   git -C "$repodir" fetch --prune origin >&2 || return 1
-  local base
-  base=$(__hr_default_branch "$repodir") || {
-    print -r -- "デフォルトブランチを特定できません: $repodir" >&2
-    return 1
-  }
+  if [[ -z $base ]]; then
+    base=$(__hr_default_branch "$repodir") || {
+      print -r -- "デフォルトブランチを特定できません: $repodir" >&2
+      return 1
+    }
+    base=origin/$base
+  fi
   local -a wtargs
-  wtargs=(-C "$repodir" --config-set "worktree-path=\"$sdir/{{ repo }}\"" -y)
+  wtargs=(-C "$repodir" --config-set "worktree-path=\"$wtdir\"" -y)
   if __hr_branch_exists "$repodir" "$branch"; then
     command wt "${wtargs[@]}" switch --no-cd "$branch" >&2 || return 1
   else
-    command wt "${wtargs[@]}" switch --no-cd --create "$branch" --base "origin/$base" >&2 || return 1
+    command wt "${wtargs[@]}" switch --no-cd --create "$branch" --base "$base" >&2 || return 1
   fi
-  [[ -d "$sdir/${repodir:t}" ]]
+  [[ -d $wtdir ]]
 }
 
 # __hr_build_tab <session-dir> <label> <repo...>

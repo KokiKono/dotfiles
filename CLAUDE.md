@@ -63,6 +63,7 @@ tests/
 ├── claude/kb-checks.bats          # unit tests for the hook that runs kb's checks after edits and before commits / PRs
 ├── claude/comment-check.bats      # unit tests for the comment-check skill's added_comments.py
 ├── claude/multi-review.bats       # unit tests for the multi-review skill's multi-review.sh (CLI をスタブ)
+├── claude/parallel-impl.bats      # unit tests for the parallel-impl skill's panes.zsh (herdr-app・hc・wt をスタブ)
 ├── claude/japanese-reply.bats     # unit tests for the Stop hook that makes Claude rewrite English replies
 ├── claude/writing-retro{,-auto}.bats # unit tests for the writing-retro skill's retro.sh / auto.sh
 ├── claude/review-insights.bats    # unit tests for the review-insights skill's stack.sh / daily.sh
@@ -757,7 +758,7 @@ sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply KokiKono
   `japanese-reply.py`, `herdr-agent-state.sh`, `cbm-*` from codebase-memory-mcp) and `scripts/`
   (`merge-{local,worktree}-permissions.py`, run by the Stop / WorktreeRemove hooks). Only the
   **self-authored** skills are tracked as files (`my-voice`, `optimize-prompt`, `pr-screenshot`,
-  `github-attach`, `codebase-memory`, `learning-code`, `ubiquitous-language`, `dev-server`, `explain-before-shorten`, `takt-order`, `hello-search`, `hello-manual-test`, `hello-issue`, `writing-retro`, `review-insights`, `pr-followup`, `report-my-channel`, `mutation-check`, `comment-check`, `multi-review`; plus the `md-diff-preview` mod under `skills/`). If you add a hook or script referenced from `settings.json`, add it to
+  `github-attach`, `codebase-memory`, `learning-code`, `ubiquitous-language`, `dev-server`, `explain-before-shorten`, `takt-order`, `hello-search`, `hello-manual-test`, `hello-issue`, `writing-retro`, `review-insights`, `pr-followup`, `report-my-channel`, `mutation-check`, `comment-check`, `multi-review`, `parallel-impl`; plus the `md-diff-preview` mod under `skills/`). If you add a hook or script referenced from `settings.json`, add it to
   `home/dot_claude/` too — `apply.bats` asserts every name mentioned in `settings.json` is actually
   deployed. The global instructions are for **any** project, so keep employer/project-specific rules
   out of them — this repo is PUBLIC and `apply.bats` greps them for leaked proper nouns.
@@ -824,6 +825,25 @@ sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply KokiKono
   - 結果は `~/.cache/multi-review/<repo>-<時刻>/`（`MULTI_REVIEW_HOME` で変えられる）
   - **macOS の bash 3.2 は、`$rc（` のように変数の直後に全角文字があると変数名の一部として読む。** 全角文字の
     前の変数は `${rc}` と波括弧で囲むこと
+- **`home/dot_claude/skills/parallel-impl/`** は、1 つの issue を複数の PR に分け、PR ごとに worktree を切って同じタブに
+  herdr のペインを割り、子の claude に並列で実装させるスキル。スキルを読んだセッションは main（監視役）になり、
+  分割計画の承認を取ったあと、5 分ごとの cron（CronCreate、セッションの中だけ）で子を見て、質問や権限確認に代わりに答える。
+  子は Draft PR と pr-followup まで進め、マージと Ready for review は人がする。知っておくこと:
+  - **前提が覆る判断（要求・UI/UX・セキュリティ・性能・戻しにくい変更・PdM の確認）は人に聞き、軽微な判断は
+    `general-purpose` の subagent に Slack・Notion・過去の PR を探させて第三者検証してから答える。** 線引きは
+    `references/judgment.md`、検証の指示は `references/verify.md`。検証で不合格なら人に聞き、より良い案があれば採る。
+    AI が決めたことは `decisions.md` に残し、最後の報告に載せる
+  - **人に聞くときは main で AskUserQuestion を使わない。** ダイアログの間は main が入力待ちにならず cron が発火しないので、
+    他のペインの監視まで止まる。チャットに書いてターンを終え、PushNotification で知らせる。止めるのはその PR と依存先だけ
+  - **ペインの操作は `scripts/panes.zsh` だけ**（spawn / status / read / keys / send）。TUI と app の差は herdr-lib の
+    `__hz_pane_status` / `__hz_read_pane` / `__hz_send_keys` / `__hz_send_text` / `__hz_current_pane` が持つ。
+    子への指示は本文を打ち込まず、`.parallel-impl/prompts/<id>.md` の場所だけを送る（改行で途中送信されるのを避け、
+    文脈を失った子が読み直せるようにするため）。子の区切りは画面の最後の `PARALLEL-IMPL: DONE <URL>` /
+    `NEED-HUMAN <理由>` の印で拾う
+  - 置き場は `<セッション>/.parallel-impl/`（worktree の外）。worktree は `<セッション>/<repo>-<slug>` で、同じリポジトリの
+    依存先があればそのブランチから切る（積み上げる PR）。同時に動かす子は 4 まで
+  - TUI の `herdr agent get` が状態を返すフィールド名は、TUI のサーバーを止めている間に書いたので実物で確かめていない
+    （`state` → `status` の順に読む）。app（`hc get` の `status.state`）は実物で確かめた
 - **`home/dot_claude/skills/md-diff-preview/` はスキルではなく Claude Code の mod（hooks モジュールだけのプラグイン）。**
   Write / Edit で Markdown を変えたとき、会話欄の diff の代わりに、整形した本文に削除・追加の帯を付けた差分を描く。
   知っておくこと:
