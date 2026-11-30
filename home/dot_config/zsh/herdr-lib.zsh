@@ -317,3 +317,78 @@ __hz_prompt_agent() {
     || return 1
   herdr agent prompt "$label" "$text" >/dev/null 2>&1
 }
+
+# __hz_current_pane → この zsh が動いているペインの id。
+__hz_current_pane() {
+  emulate -L zsh
+  local pane
+  if __hz_is_app; then
+    pane=$(__hz_app_lookup terminal "$HC_TERMINAL_ID" pane)
+  else
+    pane=${HERDR_PANE_ID:-$(herdr pane current --current 2>/dev/null | jq -r '.result.pane.pane_id // empty')}
+  fi
+  [[ -n $pane ]] || return 1
+  print -r -- "$pane"
+}
+
+# __hz_pane_status <pane_id> → "<state>\t<要約>"。
+# state は idle / working / blocked / done / unknown。claude が居なければ none。
+# 要約は claude が自分で報告する一言で、app だけが持つ（TUI では空）。
+__hz_pane_status() {
+  emulate -L zsh
+  if __hz_is_app; then
+    local term
+    term=$(__hz_app_terminal_of "$1")
+    [[ -n $term ]] || { print -r -- $'none\t'; return 1; }
+    hc get "$term" --json 2>/dev/null | jq -r '
+      [ (.status.state // (if .foreground.name == "claude" then "unknown" else "none" end)),
+        (.status.msg // "") ] | @tsv'
+    return
+  fi
+  local out
+  out=$(herdr agent get "$1" 2>/dev/null | jq -r '
+    [ (.result.agent.state // .result.agent.status // "none"), "" ] | @tsv')
+  print -r -- "${out:-$'none\t'}"
+}
+
+# __hz_read_pane <pane_id> [<行数>] : 画面と、その上の履歴を行数ぶん出す。
+__hz_read_pane() {
+  emulate -L zsh
+  local pane=$1 lines=${2:-80}
+  if __hz_is_app; then
+    local term
+    term=$(__hz_app_terminal_of "$pane")
+    [[ -n $term ]] || return 1
+    hc read "$term" --lines "$lines" 2>/dev/null
+    return
+  fi
+  herdr pane read "$pane" --source recent-unwrapped --lines "$lines" 2>/dev/null
+}
+
+# __hz_send_keys <pane_id> <key>... : enter / esc / up / 1 などのキーを押す。ダイアログへの応答に使う。
+__hz_send_keys() {
+  emulate -L zsh
+  local pane=$1; shift
+  if __hz_is_app; then
+    local term
+    term=$(__hz_app_terminal_of "$pane")
+    [[ -n $term ]] || return 1
+    hc keys "$term" "$@" >/dev/null 2>&1
+    return
+  fi
+  herdr pane send-keys "$pane" "$@" >/dev/null 2>&1
+}
+
+# __hz_send_text <pane_id> <text> : 入力待ち（idle か done）の claude に文を送る。待たない。
+__hz_send_text() {
+  emulate -L zsh
+  local pane=$1 text=$2
+  if __hz_is_app; then
+    local term
+    term=$(__hz_app_terminal_of "$pane")
+    [[ -n $term ]] || return 1
+    hc send "$term" "$text" >/dev/null 2>&1
+    return
+  fi
+  herdr agent prompt "$pane" "$text" >/dev/null 2>&1
+}

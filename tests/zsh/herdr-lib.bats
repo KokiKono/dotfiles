@@ -206,3 +206,24 @@ run_app() {
     run_app '__hz_close_tab tb2'
     grep -q -- 'do tab.close --id tb2 --confirmed true' "${CALLS}"
 }
+
+@test "__hz_pane_status / __hz_send_keys / __hz_read_pane (tui): go through herdr agent and pane" {
+    CALLS="${BATS_TEST_TMPDIR}/calls"
+    cat >"${STUB}/herdr" <<EOF2
+#!/usr/bin/env bash
+echo "herdr \$*" >>"${CALLS}"
+case "\$1 \$2" in
+  "agent get") echo '{"result":{"agent":{"agent":"claude","state":"blocked"}}}' ;;
+  "pane read") echo "screen" ;;
+esac
+EOF2
+    chmod +x "${STUB}/herdr"
+    run_fn '__hz_pane_status w1:p2' HERDR_ENV=1
+    [ "$output" = $'blocked\t' ]
+    run_fn '__hz_send_keys w1:p2 esc' HERDR_ENV=1
+    [ "$status" -eq 0 ]
+    grep -qx -- 'herdr pane send-keys w1:p2 esc' "${CALLS}"
+    run_fn '__hz_read_pane w1:p2 40' HERDR_ENV=1
+    [ "$output" = "screen" ]
+    grep -qx -- 'herdr pane read w1:p2 --source recent-unwrapped --lines 40' "${CALLS}"
+}

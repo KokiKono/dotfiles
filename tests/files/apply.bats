@@ -138,7 +138,8 @@ setup() {
     # wt は fetch せず base もローカルのデフォルトブランチなので、古い base から
     # 枝が生えないよう fetch と --base origin/<default> が入っていること
     grep -q 'fetch --prune origin' "${TESTHOME}/.config/zsh/hello-run.zsh"
-    grep -q -- '--base "origin/\$base"' "${TESTHOME}/.config/zsh/hello-run.zsh"
+    grep -q 'base=origin/\$base' "${TESTHOME}/.config/zsh/hello-run.zsh"
+    grep -q -- '--base "\$base"' "${TESTHOME}/.config/zsh/hello-run.zsh"
 }
 
 @test "apply: hello-run herdr plugin is deployed and runnable" {
@@ -461,6 +462,21 @@ for manifest in glob.glob(os.path.join(sys.argv[2], '*', 'herdr-plugin.toml')):
     [ -x "${TESTHOME}/.claude/skills/multi-review/scripts/multi-review.sh" ]
     # ターミナルから呼ぶ alias が配備先のスクリプトを指していること
     grep -qF '~/.claude/skills/multi-review/scripts/multi-review.sh' "${TESTHOME}/.config/zsh/aliases.zsh"
+}
+
+@test "apply: parallel-impl skill is deployed with its script and no work repo names" {
+    SKILL="${TESTHOME}/.claude/skills/parallel-impl"
+    [ -x "${SKILL}/scripts/panes.zsh" ]
+    # スクリプトは配備先の herdr-lib / hello-run を source する
+    [ -f "${TESTHOME}/.config/zsh/herdr-lib.zsh" ]
+    [ -f "${TESTHOME}/.config/zsh/hello-run.zsh" ]
+    # 第三者検証の subagent は会話を引き継がない種類にする（main の判断に引きずられないため）
+    grep -qF 'general-purpose' "${SKILL}/references/verify.md"
+    # 子への指示の「してはいけないこと」に、マージと Ready for review への変更が載っている（人が最後に確かめる）
+    grep -qF 'gh pr merge' "${SKILL}/references/child-prompt.md"
+    grep -qF 'gh pr ready' "${SKILL}/references/child-prompt.md"
+    run grep -rniE 'hello-ai|auto_reserve' "${SKILL}"
+    [ "$status" -ne 0 ]
 }
 
 @test "apply: md-diff-preview mod is deployed as a plugin under skills" {
