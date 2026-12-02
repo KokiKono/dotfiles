@@ -340,7 +340,7 @@ for manifest in glob.glob(os.path.join(sys.argv[2], '*', 'herdr-plugin.toml')):
     for s in my-voice optimize-prompt pr-screenshot github-attach codebase-memory \
              learning-code ubiquitous-language dev-server explain-before-shorten takt-order \
              hello-search hello-manual-test hello-issue writing-retro pr-followup report-my-channel \
-             mutation-check comment-check multi-review; do
+             mutation-check comment-check multi-review hc; do
         [ -f "${TESTHOME}/.claude/skills/${s}/SKILL.md" ]
         grep -q "^name: ${s}$" "${TESTHOME}/.claude/skills/${s}/SKILL.md"
         grep -q '^description: ' "${TESTHOME}/.claude/skills/${s}/SKILL.md"
@@ -622,7 +622,7 @@ for manifest in glob.glob(os.path.join(sys.argv[2], '*', 'herdr-plugin.toml')):
     # 外部スキルは install/macos/skills.sh が `npx skills add` で入れるので
     # chezmoi は本体も symlink も配置しないこと
     [ ! -e "${TESTHOME}/.agents/skills" ]
-    for s in agent-browser design-doc-mermaid grill-me humanizer-ja show-me herdr; do
+    for s in agent-browser design-doc-mermaid grill-me humanizer-ja show-me; do
         [ ! -e "${TESTHOME}/.claude/skills/${s}" ]
     done
 }

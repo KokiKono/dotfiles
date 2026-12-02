@@ -20,15 +20,6 @@
       "installedAt": "2026-07-07T02:15:05.205Z",
       "updatedAt": "2026-07-07T02:15:05.205Z"
     },
-    "herdr": {
-      "source": "ogulcancelik/herdr",
-      "sourceType": "github",
-      "sourceUrl": "https://github.com/ogulcancelik/herdr.git",
-      "skillPath": "SKILL.md",
-      "skillFolderHash": "8d2af4e046c2a95dfc54aafd6f88da12389d76e8",
-      "installedAt": "2026-07-07T02:53:07.110Z",
-      "updatedAt": "2026-07-17T08:41:20.805Z"
-    },
     "humanizer-ja": {
       "source": "gonta223/humanizer-ja",
       "sourceType": "github",
