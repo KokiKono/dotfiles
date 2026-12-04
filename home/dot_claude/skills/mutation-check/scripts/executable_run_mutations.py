@@ -22,8 +22,14 @@
   invalid  定義の誤り（old が 1 回だけ現れる、を満たさない等）。コードを直して定義が古くなったときもこれになる
 
 書き換えたファイルは、テストの成否や中断にかかわらず毎回元の内容に戻す。
+
+テストを流す数は、同時に動いている全部の run_mutations.py を合わせて MUTATION_CHECK_SLOTS（既定 4、0 で無制限）
+までに抑える。枠が空くまで待ち、待った時間は時間の上限にも基準の秒数にも数えない。
+Vitest の worker は、VITEST_MAX_WORKERS が無ければ 2 にする。
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -72,6 +78,8 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CACHE_VERSION = 1
 CACHE_DAYS = 30
 CACHED = ("killed", "survived")
+DEFAULT_SLOTS = 4
+SLOT_POLL = 0.2
 
 
 class DefinitionError(Exception):
@@ -90,6 +98,90 @@ RUNNING = set()
 # 止めた後に、空いたワーカーが次のテストを始めないようにする。RUNNING への出し入れと同じロックで見る
 STOPPING = threading.Event()
 RUNNING_LOCK = threading.Lock()
+
+
+class Slots:
+    """マシン全体で同時に流すテストの数を、ロックファイルの数で抑える。
+
+    枠は flock で取る。プロセスが kill -9 で落ちてもロックはカーネルが外すので、枠が漏れない。
+    テストのプロセスには fd を渡さない（Popen の close_fds）ので、残った子プロセスが枠を握り続けることもない。
+    枠を探す前に gate を取る。取らないと、枠を手放した実行がすぐ取り直し、先に待っていた実行に回らない。
+    """
+
+    def __init__(self, count, dir):
+        self.count, self.dir = count, dir
+        self.announced = False
+        if count:
+            dir.mkdir(parents=True, exist_ok=True)
+
+    def lock(self, name):
+        """取れたら fd、取れなければ None を返す。止めたときに抜けられるよう、待つときは呼び出し側で回す。"""
+        fd = os.open(self.dir / name, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @contextlib.contextmanager
+    def held(self):
+        """枠を 1 つ取ってから with の中を実行し、出るときに返す。
+
+        無制限のときと、枠を待っている間に止められたときは、枠を持たないまま with の中を実行する。
+        """
+        fd = None
+        if self.count:
+            try:
+                fd = self.acquire()
+            except OSError as e:
+                # 流している途中でキャッシュのディレクトリを消されても、止めずに流し続ける
+                print(f"run_mutations: 実行枠を取れないので、数を抑えずに流す: {e}", file=sys.stderr)
+        try:
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def acquire(self):
+        gate = None
+        try:
+            while not STOPPING.is_set():
+                if gate is None:
+                    gate = self.lock("gate")
+                if gate is not None:
+                    for i in range(self.count):
+                        fd = self.lock(str(i))
+                        if fd is not None:
+                            return fd
+                if not self.announced:
+                    self.announced = True
+                    print(f"実行枠が空くのを待っている（MUTATION_CHECK_SLOTS={self.count}。"
+                          "ほかの mutation-check も合わせた同時に流すテストの数）", flush=True)
+                time.sleep(SLOT_POLL)
+            return None
+        finally:
+            if gate is not None:
+                os.close(gate)
+
+
+def open_slots():
+    value = os.environ.get("MUTATION_CHECK_SLOTS", str(DEFAULT_SLOTS))
+    if not value.isdigit():
+        sys.exit(f"run_mutations: MUTATION_CHECK_SLOTS は 0 以上の整数にする: {value}")
+    try:
+        # 置き場はキャッシュのディレクトリから導かない。MUTATION_CHECK_CACHE を差し替えた実行も、ほかの worktree と同じ枠を数える
+        root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        return Slots(int(value), root / "mutation-check" / "slots")
+    except OSError as e:
+        print(f"run_mutations: 実行枠の置き場を作れないので、数を抑えずに流す: {e}", file=sys.stderr)
+        return Slots(0, None)
+
+
+SLOTS = Slots(0, None)
 
 
 def cache_path():
@@ -268,23 +360,28 @@ def load_definition(path):
 
 
 def run_command(command, worker, timeout):
-    """(終了コード, 出力) を返す。上限を超えたら終了コードは None。"""
+    """(終了コード, 出力, 秒) を返す。上限を超えたら終了コードは None。
+
+    実行枠は呼び出し元が SLOTS.held() で取る。枠を待っている間に止められると、枠を持たないまま呼ばれるが、
+    下の STOPPING の確認で何も流さずに返る。
+    """
     # テストのコマンドがラッパー越しに子プロセスを作るので、上限を超えたらグループごと止める。
     # コンテナの中で動くテストまでは止められない
     with RUNNING_LOCK:
         if STOPPING.is_set():
-            return None, ""
+            return None, "", 0.0
+        started = time.monotonic()
         proc = subprocess.Popen(
-            command, cwd=worker.dir, env=worker.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            errors="replace", start_new_session=True,
+            command, cwd=worker.dir, env=worker.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", start_new_session=True,
         )
         RUNNING.add(proc)
     try:
         output, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, output
+        return proc.returncode, output, time.monotonic() - started
     except subprocess.TimeoutExpired:
         kill_group(proc)
-        return None, ""
+        return None, "", time.monotonic() - started
     except BaseException:
         kill_group(proc)
         raise
@@ -295,9 +392,7 @@ def run_command(command, worker, timeout):
 
 def run_tests(config, tests, timeout, worker):
     """(status, 集計の行, 秒) を返す。status は passed / killed / broken / timeout。集計の行が無ければ NO_SUMMARY。"""
-    started = time.monotonic()
-    returncode, output = run_command(config["command"] + list(tests), worker, timeout)
-    seconds = time.monotonic() - started
+    returncode, output, seconds = run_command(config["command"] + list(tests), worker, timeout)
     if returncode is None:
         return "timeout", f"{timeout:.0f} 秒を超えた", seconds
     output = ANSI.sub("", output)
@@ -342,13 +437,20 @@ def mutate(mutation):
     return original, original[:offset] + new + original[offset + len(old):]
 
 
+def run_baseline(config, tests, timeout, worker):
+    with SLOTS.held():
+        return run_tests(config, tests, timeout, worker)
+
+
 def apply_and_run(mutation, original, mutated, config, timeout, worker):
     path = worker.dir / mutation["file"]
-    try:
-        path.write_bytes(mutated)
-        status, summary, seconds = run_tests(config, mutation["tests"], timeout, worker)
-    finally:
-        path.write_bytes(original)
+    # 枠を取ってから書き換える。先に書くと、枠を待つ間（ほかの実行のテストが終わるまで）作業ツリーに変異が残る
+    with SLOTS.held():
+        try:
+            path.write_bytes(mutated)
+            status, summary, seconds = run_tests(config, mutation["tests"], timeout, worker)
+        finally:
+            path.write_bytes(original)
     return ("survived" if status == "passed" else status), summary, seconds
 
 
@@ -367,7 +469,8 @@ def make_workers(jobs, config, root):
         if done.returncode != 0:
             return f"作業ツリーを複製できない: {done.stderr.strip()}"
         if parallel.get("setup"):
-            returncode, output = run_command(parallel["setup"], worker, BASELINE_TIMEOUT)
+            with SLOTS.held():
+                returncode, output, _ = run_command(parallel["setup"], worker, BASELINE_TIMEOUT)
             if returncode != 0:
                 return f"ワーカー {worker.number} の setup が失敗した:\n{output.strip()[-2000:]}"
         return None
@@ -444,6 +547,12 @@ def main():
         # ワーカーごとに DB などを分けないと、同じテストのデータを取り合って落ち、それを検出と数えてしまう
         sys.exit("run_mutations: --jobs を使うには、定義に parallel（ワーカーを分ける環境変数）を書く")
 
+    global SLOTS
+    SLOTS = open_slots()
+    # 枠は流すコマンドの数しか数えないので、テスト 1 回が立てる worker の数はここで絞る。
+    # 定義の command がラッパーのスクリプトでも届くよう、引数ではなく環境変数で渡す
+    os.environ.setdefault("VITEST_MAX_WORKERS", "2")
+
     # kill されたときや端末を閉じられたときも finally でファイルを戻せるよう、シグナルを例外に変える
     for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
         signal.signal(number, lambda n, _: sys.exit(128 + n))
@@ -472,8 +581,9 @@ def main():
             # 集計の行を拾えないと、検出と「壊れた」を分けられない
             sys.exit("run_mutations: 基準の出力に集計の行が無い。runner か summary_pattern を直す")
         # 条件式や算術の書き換えは無限ループを作りやすい。固定の長い上限だと 1 件ごとに待たされる。
-        # 並列のときは同じマシンで jobs 本が CPU と DB を取り合い、基準より遅くなるので、その分を見込む
-        timeouts[tests] = config["timeout"] or max(MIN_TIMEOUT, seconds * 3 * jobs)
+        # 並列のときは同じマシンで jobs 本（実行枠より多くは同時に流れない）が CPU と DB を取り合い、
+        # 基準より遅くなるので、その分を見込む
+        timeouts[tests] = config["timeout"] or max(MIN_TIMEOUT, seconds * 3 * min(jobs, SLOTS.count or jobs))
 
     def write_out(counts=None, **totals):
         if args.out:
@@ -542,7 +652,7 @@ def main():
 
         # キャッシュ（sqlite）はスレッドをまたいで使えないので、ワーカーにはテストを流すことだけをさせる
         pool = ThreadPoolExecutor(len(workers))
-        runs = [pool.submit(on_worker, run_tests, config, tests, config["timeout"] or BASELINE_TIMEOUT)
+        runs = [pool.submit(on_worker, run_baseline, config, tests, config["timeout"] or BASELINE_TIMEOUT)
                 for tests in groups]
         for tests, run in zip(groups, runs):
             result, release = result_of(run)
