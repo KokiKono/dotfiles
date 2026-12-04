@@ -13,7 +13,7 @@ setup() {
     KB_SCRIPT="${REPO_ROOT}/${SKILL}/scripts/executable_kb.sh"
     export HOME="${BATS_TEST_TMPDIR}/home"
     mkdir -p "${HOME}"
-    unset HELLO_RUN_KB
+    unset HELLO_RUN_KB XDG_CACHE_HOME
     cd "${BATS_TEST_TMPDIR}"
 
     printf 'limit = 4\nkeep = true\n' > target.txt
@@ -374,7 +374,7 @@ calls() {
     run python3 "${RUN}" def.json --out out.json
     [ "$(calls)" = "4" ]
     [ "$(jq -r 'has("cached")' out.json)" = "false" ]
-    [ ! -e "${HOME}/.cache/mutation-check" ]
+    [ ! -e "${HOME}/.cache/mutation-check/cache.sqlite3" ]
 }
 
 @test "mutation-check tests: each mutation runs only the tests of its file" {
@@ -498,6 +498,146 @@ copies() {
     # fake-runner の sleep 20.37 が残っていれば、止めたワーカーのテストが動き続けている
     run pgrep -f 'sleep 20.37'
     [ "$status" -ne 0 ]
+}
+
+# 実行枠の検証用。parallel_setup の定義を使い、テストは流すたびに開始で +、終了で - を絶対パスの LOG に足し、
+# 待つ（既定 1 秒）。max_running がその並びから、同時に動いていたテストの最大数を出す
+slots_setup() {
+    parallel_setup
+    export LOG="${BATS_TEST_TMPDIR}/running"
+    cat > fake-runner <<'EOF'
+#!/usr/bin/env bash
+echo + >> "$LOG"
+echo "VITEST_MAX_WORKERS=${VITEST_MAX_WORKERS:-}" >> "$LOG.env"
+# other/ の実行が流している間に、元の作業ツリーに変異が入っていたら記録する
+if [ -e ../def.json ] && grep -q 'limit = 5' ../target.txt; then echo leaked >> "$LOG.leak"; fi
+sleep "${RUNNER_SLEEP:-1}"
+echo - >> "$LOG"
+if grep -q 'limit = 5' target.txt; then echo "3 examples, 1 failure"; exit 1; fi
+echo "3 examples, 0 failures"
+EOF
+}
+
+max_running() {
+    awk '/\+/ { n++; if (n > max) max = n } /-/ { n-- } END { print max + 0 }' "$LOG"
+}
+
+# 別の作業ツリーとして other/ を作り、そこで run_mutations を裏で流す。引数は env に渡す環境変数の代入で、
+# run_mutations への引数は OTHER_ARGS に書く。pid は BG_PID に入る
+run_other() {
+    mkdir -p other
+    cp target.txt def.json fake-runner fake-setup other/
+    # shellcheck disable=SC2086
+    (cd other && exec env "$@" python3 "${RUN}" def.json ${OTHER_ARGS:-} > log 2>&1) &
+    BG_PID=$!
+}
+
+# 枠 0 番を取れるか（取れたらすぐ放す）
+slot_free() {
+    python3 -c 'import fcntl, sys; fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' \
+        "${HOME}/.cache/mutation-check/slots/0" 2>/dev/null
+}
+
+wait_started() {
+    for _ in $(seq 50); do grep -q + "$LOG" 2>/dev/null && return 0; sleep 0.1; done
+    return 1
+}
+
+@test "mutation-check slots: --jobs runs no more tests at once than MUTATION_CHECK_SLOTS" {
+    slots_setup
+    MUTATION_CHECK_SLOTS=2 run python3 "${RUN}" def.json --jobs 4 --out out.json
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '[.results[] | "\(.label)=\(.status)"] | join(",")' out.json)" = "k1=killed,s1=survived,k2=killed,s2=survived" ]
+    [ "$(max_running)" = "2" ]
+    [[ "$output" == *"MUTATION_CHECK_SLOTS=2"* ]] || false
+}
+
+@test "mutation-check slots: separate runs share the slots of the machine" {
+    slots_setup
+    export RUNNER_SLEEP=0.3
+    run_other MUTATION_CHECK_SLOTS=1
+    MUTATION_CHECK_SLOTS=1 run python3 "${RUN}" def.json --out out.json
+    wait "$BG_PID"
+    [ "$status" -eq 0 ]
+    [ "$(max_running)" = "1" ]
+    # 基準 1 回 + 変異 4 件を、2 つの実行がそれぞれ流した
+    [ "$(grep -c + "$LOG")" = "10" ]
+    # 枠を待っている間は、作業ツリーに変異を書かない
+    [ ! -e "$LOG.leak" ]
+}
+
+@test "mutation-check slots: a run that started first does not keep the slot until it ends" {
+    slots_setup
+    run_other MUTATION_CHECK_SLOTS=1
+    wait_started
+    # 先の実行は基準 + 変異 4 件で 5 秒かかる。枠を交互に使えば、こちらの 2 回はその途中で終わる
+    MUTATION_CHECK_SLOTS=1 run python3 "${RUN}" def.json --only k1 --out out.json
+    alive=no
+    kill -0 "$BG_PID" 2>/dev/null && alive=yes
+    wait "$BG_PID"
+    [ "$status" -eq 0 ]
+    [ "$alive" = "yes" ]
+    [ "$(max_running)" = "1" ]
+}
+
+@test "mutation-check slots: the waiting time is not counted in the run seconds" {
+    slots_setup
+    OTHER_ARGS="--only k1" run_other RUNNER_SLEEP=3 MUTATION_CHECK_SLOTS=1
+    wait_started
+    MUTATION_CHECK_SLOTS=1 run python3 "${RUN}" def.json --only k1 --out out.json
+    wait "$BG_PID"
+    [ "$status" -eq 0 ]
+    # 相手の基準と k1 の 2 回（3 秒ずつ）と交互に流れるので、こちらは 1 回ごとに最大 3 秒待つ。
+    # 基準も k1 も、秒数には待ち時間を入れず、テスト自体の 1 秒だけを数える
+    [[ "$output" == *"実行枠が空くのを待っている"* ]] || false
+    [[ "$output" == *"基準: 3 examples, 0 failures（1 秒）"* ]] || false
+    [ "$(jq -r '.results[0].seconds < 2' out.json)" = "true" ]
+}
+
+@test "mutation-check slots: a run killed with SIGKILL gives its slot back" {
+    slots_setup
+    run_other RUNNER_SLEEP=30.41 MUTATION_CHECK_SLOTS=1
+    wait_started
+    run slot_free
+    [ "$status" -ne 0 ]
+    kill -KILL "$BG_PID"
+    wait "$BG_PID" || true
+    # kill -9 では finally が走らず、テストのプロセスも残る。それでも枠は空く
+    MUTATION_CHECK_SLOTS=1 run python3 "${RUN}" def.json --only k1 --out out.json
+    pkill -f 'sleep 30.41' || true
+    [ "$status" -eq 0 ]
+    [ "$(status_of k1)" = "killed" ]
+}
+
+@test "mutation-check slots: the slots are shared even when the cache is moved" {
+    slots_setup
+    export RUNNER_SLEEP=0.3
+    run_other MUTATION_CHECK_SLOTS=1 MUTATION_CHECK_CACHE="${BATS_TEST_TMPDIR}/a/cache.sqlite3"
+    MUTATION_CHECK_SLOTS=1 MUTATION_CHECK_CACHE="${BATS_TEST_TMPDIR}/b/cache.sqlite3" run python3 "${RUN}" def.json
+    wait "$BG_PID"
+    [ "$status" -eq 0 ]
+    [ "$(max_running)" = "1" ]
+}
+
+@test "mutation-check slots: vitest gets 2 workers unless VITEST_MAX_WORKERS is set" {
+    slots_setup
+    RUNNER_SLEEP=0 run python3 "${RUN}" def.json --only k1 --jobs 2
+    [ "$status" -eq 0 ]
+    [ "$(sort -u "$LOG.env")" = "VITEST_MAX_WORKERS=2" ]
+    rm "$LOG.env"
+    RUNNER_SLEEP=0 VITEST_MAX_WORKERS=6 run python3 "${RUN}" def.json --only k1
+    [ "$status" -eq 0 ]
+    [ "$(sort -u "$LOG.env")" = "VITEST_MAX_WORKERS=6" ]
+}
+
+@test "mutation-check slots: 0 means no limit and a non-number is rejected" {
+    slots_setup
+    MUTATION_CHECK_SLOTS=0 run python3 "${RUN}" def.json --jobs 4 --out out.json
+    [ "$status" -eq 0 ]
+    [ "$(max_running)" -ge 3 ]
+    MUTATION_CHECK_SLOTS=many run python3 "${RUN}" def.json
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"MUTATION_CHECK_SLOTS"* ]] || false
 }
 
 # 差分のあるリポジトリを作る。base は最初のコミット

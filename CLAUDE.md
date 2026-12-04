@@ -614,6 +614,14 @@ sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply KokiKono
     テストのファイル）があるときだけ。`command` に埋めたテストは見分けられず、全変異に同じテストを流すと
     どれか 1 つを直しただけで全件が外れる。定義に出てこないファイル（PR で変えていない呼び出し先、factory）の
     変更には気づかないので `--no-cache` がある。kb に置かないのは、消えても流し直せば戻り、autosave の履歴を太らせるだけだから
+  - **同時に流すテストの数は、全 worktree の実行を合わせて `MUTATION_CHECK_SLOTS`（既定 4）まで。** 並行する
+    セッションが 10 個ほど同時に流すと、テストのたびに立つ Rails のコンテナと vitest の worker でメモリが尽き、
+    マシン全体が遅くなったため。枠は `~/.cache/mutation-check/slots/` のロックファイルを flock で取る（kill -9 でも
+    カーネルが外すので漏れない）。枠を探す前に `gate` を取るのは、枠を手放した実行がすぐ取り直して、待っている
+    実行に回らないのを防ぐため。置き場はキャッシュ（`MUTATION_CHECK_CACHE`）と分けてある（差し替えた実行も
+    同じ枠を数えるように）。枠は流すコマンドの数しか数えないので、Vitest の worker は `VITEST_MAX_WORKERS=2` で
+    絞る（定義の command がラッパーでも届くよう環境変数で渡す）。DB 系のコンテナはすでに BE リポジトリの `bin/wt-run` が全 worktree で共有して
+    いるので、減らせるのはテストを流すプロセスの数だけだった
   - 初回は PR を Ready にする前に流す。2 回目からはキャッシュがあるので、直すたびに流してよい。pr-followup が
     AI レビューを始める前と、指摘を直した周の push の前に呼ぶ（下の pr-followup の項）
   - **`tests` のある定義では、`run_mutations.py` は `--survivors-of` を無視して全部の変異を対象にする。** キャッシュを
